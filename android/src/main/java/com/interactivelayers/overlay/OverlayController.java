@@ -314,11 +314,18 @@ public final class OverlayController implements AutoCloseable, Player.Listener, 
             if (midrollCreativeId != null) return System.currentTimeMillis();
             return position < 0 ? C.TIME_UNSET : position;
         }
-        if (window.windowStartTimeMs == C.TIME_UNSET || position < 0) {
-            return midrollCreativeId == null ? C.TIME_UNSET : System.currentTimeMillis();
-        }
-        long time = window.windowStartTimeMs + position;
+        long time = liveTime(window.windowStartTimeMs, position);
+        if (time == C.TIME_UNSET) return midrollCreativeId == null ? C.TIME_UNSET : System.currentTimeMillis();
         return midrollCreativeId == null && adDetector != null && adDetector.isLinearAd(time) ? C.TIME_UNSET : time;
+    }
+
+    /**
+     * The programme time of a position in a live window, or TIME_UNSET when it cannot be told. The position is
+     * negative for a player that fell behind the start of the window and is still playing what it had loaded.
+     */
+    static long liveTime(long windowStartTimeMs, long positionMs) {
+        if (windowStartTimeMs == C.TIME_UNSET || positionMs == C.TIME_UNSET) return C.TIME_UNSET;
+        return windowStartTimeMs + positionMs;
     }
 
     private void update() {
