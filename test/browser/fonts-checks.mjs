@@ -26,7 +26,8 @@ export function fontChecks() {
       expect(loaded, 'faces for weight ' + weight).toEqual(['loaded']);
     }
     const faces = await page.evaluate(() => [...document.fonts].map(f => ({ family: f.family.replace(/"/g, ''), weight: f.weight, status: f.status })));
-    expect(faces).toEqual([{ family: 'IL Montserrat', weight: '100 900', status: 'loaded' }]);
+    expect(faces.find(face => face.family === 'IL Montserrat')).toEqual(
+      { family: 'IL Montserrat', weight: '100 900', status: 'loaded' });
 
     expect(fontResponses).toHaveLength(1);
     expect(fontResponses[0].url()).toBe(baseURL + '/web/fonts/Montserrat-wght.woff2');

@@ -1,5 +1,6 @@
 import { isHttps } from './commerce.mjs';
 import { accentInk } from './tv-shop.mjs';
+import { sceneFontLoader, waitForMedia } from './scene-assets.mjs';
 
 const types = new Set(['rect', 'ellipse', 'line', 'text', 'image', 'video', 'group', 'product']);
 const properties = ['x', 'y', 'scale', 'rotation', 'opacity'];
@@ -70,12 +71,13 @@ const place = {
 const lMask = 'polygon(75% 0, 100% 0, 100% 100%, 0 100%, 0 75%, 75% 75%)';
 const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 
-// A layer whose font list starts with Montserrat (quotes and case ignored; "Montserrat Alternates" is another family)
-// gets the SDK's own face first. Any other value is left as it is.
+// A layer whose font list starts with Inter or Montserrat gets the corresponding SDK CSS face first.
 export function sceneFontFamily(value) {
   if (typeof value !== 'string') return '';
   const first = value.split(',', 1)[0].trim().replace(/^(["'])(.*)\1$/, '$2').trim();
-  return first.toLowerCase() === 'montserrat' ? "'IL Montserrat', " + value : value;
+  if (first.toLowerCase() === 'montserrat') return "'IL Montserrat', " + value;
+  if (first.toLowerCase() === 'inter') return "'IL Inter', " + value;
+  return value;
 }
 
 export function sceneSupported(window) {
@@ -156,6 +158,25 @@ function makeMedia(doc, layer, allowVideo, allowAudio, imageUrl) {
     video.src = layer.src;
   }
   return {
+    assetJobs(signal, strictVideo) {
+      const jobs = [];
+      let posterReady;
+      if (isHttps(source)) jobs.push(() => {
+        posterReady = (typeof image.decode === 'function'
+          ? image.decode()
+          : waitForMedia(image, ['load'], () => imageReady || image.complete && image.naturalWidth > 0,
+            signal, 'scene image failed'))
+          .then(() => { imageReady = true; });
+        return posterReady;
+      });
+      const element = video;
+      if (element) jobs.push(() => waitForMedia(element, ['canplaythrough'], () => element.readyState >= 4,
+        signal, 'scene video failed').catch(error => {
+        if (signal.aborted || strictVideo || !posterReady) throw error;
+        return posterReady;
+      }));
+      return jobs;
+    },
     appendTo(node) {
       node.appendChild(image);
       if (video) node.appendChild(video);
@@ -268,20 +289,24 @@ function placeBuyChip(chip, card, texts) {
 }
 
 // All web hosts share the same scene and controls. Legacy stills retain their original path.
-export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, allowVideo, allowAudio, animate }) {
+export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, allowVideo, allowAudio,
+  animate, hidden: isHidden }) {
   const doc = stage.ownerDocument;
   const win = doc.defaultView;
   let current;
   // The first control of the scene on screen: where focus goes when a product kept past its ad is closed.
-  commerce.setFocusTarget?.(() => current?.entries.find(entry => entry.action && entry.visible)?.action ?? null);
+  commerce.setFocusTarget?.(() => current?.revealed
+    ? current.entries.find(entry => entry.action && entry.visible)?.action ?? null : null);
 
   function hide() {
     if (!current) return;
+    current.controller.abort();
     // An open product stays when its scene goes: only a closed card goes with it.
-    commerce.retire(current.originalFocus);
+    if (current.revealed) commerce.retire(current.originalFocus);
     win.cancelAnimationFrame?.(current.frame);
     current.observer?.disconnect();
     for (const entry of current.entries) entry.media?.dispose();
+    current.fonts.dispose();
     current.root.remove();
     current.floats?.remove();
     if (current.squeezed) squeeze(false);
@@ -290,16 +315,35 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
     current = null;
   }
 
-  function show(cue, time, stillActive) {
+  function reveal(time = clock()) {
+    if (!current?.ready || !current.stillActive()) return false;
+    if (current.revealed) return true;
+    current.revealed = true;
+    current.update(time);
+    current.root.style.opacity = '';
+    current.root.removeAttribute('aria-hidden');
+    if (current.floats) {
+      current.floats.style.opacity = '';
+      current.floats.removeAttribute('aria-hidden');
+    }
+    return true;
+  }
+
+  function show(cue, time, stillActive, { hidden = false, onProgress, strictVideo = true,
+    resourceTimeoutMs = 60_000 } = {}) {
     hide();
     const { scene, products } = cue;
     const root = doc.createElement('div');
+    const fonts = sceneFontLoader(doc);
+    const controller = new win.AbortController();
+    const { signal } = controller;
     const [left, top, width, height] = place[scene.format];
     const l = scene.format === 'l';
     root.className = 'il-scene';
+    root.setAttribute('aria-hidden', 'true');
     Object.assign(root.style, {
       position: 'absolute', left, top, width, height, overflow: 'hidden',
-      pointerEvents: 'none', zIndex: '1', ...(l ? { clipPath: lMask } : {}),
+      pointerEvents: 'none', opacity: '0', zIndex: '1', ...(l ? { clipPath: lMask } : {}),
     });
 
     const entries = [];
@@ -324,7 +368,7 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
         textContent = doc.createElement('div');
         textContent.textContent = text;
         Object.assign(textContent.style, {
-          color: cssColor(layer.fill) || '#fff', fontFamily: sceneFontFamily(layer.fontFamily),
+          color: cssColor(layer.fill) || '#fff', fontFamily: fonts.familyFor(layer, text),
           fontStyle: layer.fontStyle === 'italic' ? 'italic' : 'normal',
           fontWeight: Number.isFinite(Number(layer.fontWeight)) ? String(layer.fontWeight) : '',
           lineHeight: String(Number.isFinite(layer.lineHeight) && layer.lineHeight > 0 ? layer.lineHeight : 1.1),
@@ -379,7 +423,8 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
           action.setAttribute('aria-label', chipped ? `${commerce.buyLabel(offer)}: ${offer.title}` : offer.title);
           if (chipped) buyChip = makeBuyChip(doc, commerce.buyLabel(offer), cue.brand);
           action.addEventListener('click', () => {
-            if (stillActive()) commerce.open(cue, offer, action, stillActive);
+            if (current?.root === root && current.revealed && stillActive())
+              commerce.open(cue, offer, action, stillActive);
           });
         } else {
           action.href = layer.url;
@@ -416,13 +461,7 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
       root.appendChild(node);
     }
     stage.appendChild(root);
-    current = { root, entries, originalFocus: doc.activeElement };
-    // A web font arriving later changes the label's width: the chips are placed again.
-    doc.fonts?.ready?.then(() => {
-      if (current?.root !== root) return;
-      for (const entry of entries) entry.chipSize = null;
-      update(clock());
-    }).catch?.(() => {});
+    current = { root, entries, fonts, controller, stillActive, originalFocus: doc.activeElement };
     // Whatever sits under the host's controls could not be pressed. A Super or overlay moves up whole, so nothing of it
     // is clipped; in an L, whose bands are fixed, the button moves up with the layers drawn on it.
     current.liftActions = () => {
@@ -451,7 +490,9 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
             if (!current.floats) {
               current.floats = doc.createElement('div');
               current.floats.className = 'il-scene-floats';
-              Object.assign(current.floats.style, { position: 'absolute', inset: '0', overflow: 'hidden', pointerEvents: 'none', zIndex: '1' });
+              Object.assign(current.floats.style, { position: 'absolute', inset: '0', overflow: 'hidden',
+                pointerEvents: 'none', opacity: current.revealed ? '' : '0', zIndex: '1' });
+              if (!current.revealed) current.floats.setAttribute('aria-hidden', 'true');
               stage.appendChild(current.floats);
             }
             current.floats.appendChild(other.node);
@@ -477,8 +518,8 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
 
     function update(now) {
       if (!current || current.root !== root) return;
-      const elapsed = Math.min(scene.durationMs, Math.max(0, now - cue.start));
-      const movingNow = moving();
+      const elapsed = Math.min(scene.durationMs, Math.max(0, (current.revealed ? now : time) - cue.start));
+      const movingNow = current.revealed && moving();
       current.liftActions();
       const fontRatio = root.clientWidth / scene.width;
       let hasArtwork = false;
@@ -521,12 +562,13 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
         const inBand = !l || centerX + radiusX > scene.width * 0.75 || centerY + radiusY > scene.height * 0.75;
         entry.visible = active && inFrame && inBand;
         if (action) {
-          action.tabIndex = entry.visible ? 0 : -1;
-          action.style.pointerEvents = entry.visible ? 'auto' : 'none';
+          const interactive = current.revealed && entry.visible;
+          action.tabIndex = interactive ? 0 : -1;
+          action.style.pointerEvents = interactive ? 'auto' : 'none';
         }
         if (entry.visible && (draw || media?.visible())) hasArtwork = true;
       }
-      if (hasArtwork && l && cue.layout !== 'overlay' && !current.squeezed) {
+      if (hasArtwork && current.revealed && l && cue.layout !== 'overlay' && !current.squeezed) {
         if (!squeeze(true)) hasArtwork = false;
         else current.squeezed = true;
       }
@@ -534,7 +576,7 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
         squeeze(false);
         current.squeezed = false;
       }
-      root.style.display = hasArtwork ? '' : 'none';
+      root.style.display = !current.revealed || hasArtwork ? '' : 'none';
       for (const entry of entries) {
         if (!entry.buyChip || !root.clientWidth) continue;
         const inner = entries.filter(other => other.textContent && insideCard(other.layer, entry.layer));
@@ -547,20 +589,60 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
           price: /price/i.test(other.layer.binding ?? '') })));
       }
       if (current.floats) current.floats.style.display = root.style.display;
-      if (tv && hasArtwork && !current.didFocus) {
+      if (tv && current.revealed && hasArtwork && !current.didFocus) {
         const first = entries.find(entry => entry.action && entry.visible);
         if (first) {
           current.didFocus = true;
           first.action.focus();
         }
       }
-      current.visible = hasArtwork;
+      current.visible = current.revealed && hasArtwork;
     }
     current.update = update;
+    const jobs = [...fonts.jobs(), ...entries.flatMap(entry => entry.media?.assetJobs(signal, strictVideo) ?? [])];
+    function finish(at) {
+      if (current?.root !== root || !stillActive()) throw new DOMException('Scene preparation cancelled', 'AbortError');
+      current.ready = true;
+      for (const entry of entries) entry.chipSize = null;
+      if (hidden) update(time);
+      else reveal(at);
+    }
+    let ready;
+    if (!jobs.length) {
+      try {
+        finish(time);
+        ready = Promise.resolve();
+      } catch (error) {
+        if (current?.root === root) hide();
+        ready = Promise.reject(error);
+      }
+    } else {
+      let timer, abort;
+      const interrupted = new Promise((_, reject) => {
+        timer = win.setTimeout(() => reject(new Error('scene resources timed out')), resourceTimeoutMs);
+        abort = () => reject(new DOMException('Scene preparation cancelled', 'AbortError'));
+        signal.addEventListener('abort', abort, { once: true });
+      });
+      let loaded = 0;
+      const resources = Promise.all(jobs.map(async job => {
+        await job();
+        if (!signal.aborted) onProgress?.(++loaded, jobs.length);
+      }));
+      ready = Promise.race([resources, interrupted]).then(() => finish(clock())).catch(error => {
+        if (current?.root === root) hide();
+        throw error;
+      }).finally(() => {
+        win.clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+      });
+    }
+    // Rendering is also called by hosts that do not observe readiness.
+    ready.catch(() => {});
+    return ready;
   }
 
   return {
-    show, hide,
+    show, hide, reveal,
     applyAudioPermissions(cue) {
       if (!allowAudio || !current) return;
       const audible = new Set(cue.scene?.layers.filter(layer => layer.audio === true).map(layer => layer.id));
@@ -568,7 +650,7 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
     },
     update(time) { current?.update?.(time); },
     visible() {
-      if (!current?.visible || !current.root.isConnected || doc.hidden) return false;
+      if (!current?.visible || !current.root.isConnected || (isHidden ? isHidden() : doc.hidden)) return false;
       const rect = current.root.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 ||
           rect.left >= win.innerWidth || rect.top >= win.innerHeight) return false;

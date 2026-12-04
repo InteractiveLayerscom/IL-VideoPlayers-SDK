@@ -1,8 +1,10 @@
 import { fontChecks } from './fonts-checks.mjs';
 import { hostBreakChecks } from './host-break-checks.mjs';
+import { sceneReadinessChecks } from './scene-readiness-checks.mjs';
 import { containerChecks, productChecks, plainChecks, renditionChecks, stitchedChecks } from './stitched-checks.mjs';
 
 fontChecks();
+sceneReadinessChecks();
 hostBreakChecks();
 
 // Media Source players: hls.js, Shaka and Video.js (VHS) in Chromium.
