@@ -6,6 +6,12 @@ import { attachHtmlVideo, attachVideoJs, attachAvPlay, attachShaka, normalizeCue
 
 const scene = JSON.parse(readFileSync(new URL('./fixtures/creative-scene.json', import.meta.url)));
 const settle = () => new Promise(resolve => setImmediate(resolve));
+function stubMediaDecoders(window) {
+  // JSDOM has no network media decoders. These tests exercise the host and scene
+  // integration with ready media; real decode and deferred readiness have their own coverage.
+  window.HTMLImageElement.prototype.decode = async () => {};
+  Object.defineProperty(window.HTMLMediaElement.prototype, 'readyState', { get: () => 4 });
+}
 
 test('normalizes a scene without fallback art and preserves sparse offer indices', () => {
   const cue = normalizeCue({ ...scene, products: [null, scene.products[1]] });
@@ -17,6 +23,7 @@ test('normalizes a scene without fallback art and preserves sparse offer indices
 
 test('a refreshed cue revokes its secondary audio without replacing the scene or recounting it', async () => {
   const { window } = new JSDOM('<main><video></video></main>', { pretendToBeVisual: true });
+  stubMediaDecoders(window);
   const stage = window.document.querySelector('main');
   const program = stage.querySelector('video');
   Object.defineProperties(program, { paused: { value: false }, readyState: { value: 4 } });
@@ -59,6 +66,7 @@ test('a refreshed cue revokes its secondary audio without replacing the scene or
 for (const kind of ['HTML5', 'Video.js', 'AVPlay', 'Shaka']) {
   test(kind + ' negotiates, presents and tears down a declarative scene', async () => {
     const { window } = new JSDOM('<main><div id="shell"><video></video></div><div id="client"></div><div id="server"></div></main>', { pretendToBeVisual: true });
+    stubMediaDecoders(window);
     const doc = window.document;
     const stage = doc.querySelector('main');
     const shell = doc.querySelector('#shell');

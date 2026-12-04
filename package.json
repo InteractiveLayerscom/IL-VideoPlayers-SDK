@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./web/index.mjs",
+    "./scene": "./web/scene.mjs",
     "./shaka": "./web/shaka.mjs",
     "./ads": "./web/ads.mjs",
     "./avplay-ads": "./web/avplay-ads.mjs",
