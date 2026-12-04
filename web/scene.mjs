@@ -11,23 +11,52 @@ const easing = {
   'ease-in-out': t => t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2,
 };
 
+function sceneKeys(keys) {
+  if (!Array.isArray(keys)) return [];
+  const valid = key => key && Number.isFinite(key.timeMs) && key.timeMs >= 0;
+  return keys.every((key, index) => valid(key) && (!index || keys[index - 1].timeMs <= key.timeMs))
+    ? keys : keys.filter(valid).sort((a, b) => a.timeMs - b.timeMs);
+}
+
+function sceneHierarchy(layers) {
+  const byId = new Map(layers.map(layer => [layer.id, layer]));
+  const nodes = new Map();
+  function visit(layer) {
+    if (nodes.has(layer)) return nodes.get(layer);
+    // Treat a pending visit as invalid so a cycle and all of its descendants are discarded.
+    nodes.set(layer, null);
+    if (layer.hidden) return null;
+    let parent = null;
+    if (layer.parentId) {
+      const container = byId.get(layer.parentId);
+      if (container?.type !== 'group' && container?.type !== 'product') return null;
+      parent = visit(container);
+      if (!parent) return null;
+    }
+    const start = Math.max(layer.startMs ?? 0, parent?.start ?? 0);
+    const end = Math.min(layer.endMs ?? Infinity, parent?.end ?? Infinity);
+    if (parent && start >= end) return null;
+    const node = { layer, parent, start, end, keyframes: sceneKeys(layer.keyframes) };
+    nodes.set(layer, node);
+    return node;
+  }
+  return layers.map(visit).filter(Boolean);
+}
+
 export function normalizeScene(value, format) {
   if (!value || value.format !== format ||
       ![value.width, value.height, value.durationMs].every(n => Number.isFinite(n) && n > 0) ||
       !Array.isArray(value.layers) || !value.layers.length || value.layers.length > 512) return null;
-  const layers = value.layers.filter(layer => layer && !layer.hidden && types.has(layer.type) &&
+  const valid = value.layers.filter(layer => layer && types.has(layer.type) &&
     typeof layer.id === 'string' && [layer.x, layer.y, layer.width, layer.height].every(Number.isFinite) &&
-    layer.width >= 0 && layer.height >= 0).map(layer => ({
-    ...layer,
-    keyframes: Array.isArray(layer.keyframes) ? layer.keyframes.filter(frame => frame &&
-      Number.isFinite(frame.timeMs) && frame.timeMs >= 0).sort((a, b) => a.timeMs - b.timeMs) : [],
-  }));
+    layer.width >= 0 && layer.height >= 0);
+  const layers = sceneHierarchy(valid).map(({ layer, keyframes }) => ({ ...layer, keyframes: [...keyframes] }));
   return layers.length ? {
     format, width: value.width, height: value.height, durationMs: value.durationMs, layers,
   } : null;
 }
 
-function getFrame(layer, time) {
+function getFrame(layer, keyframes, time) {
   const values = {
     x: layer.x, y: layer.y, scale: 1,
     rotation: Number.isFinite(layer.rotation) ? layer.rotation : 0,
@@ -35,7 +64,7 @@ function getFrame(layer, time) {
   };
   for (const name of properties) {
     let start = 0;
-    for (const keyframe of layer.keyframes) {
+    for (const keyframe of keyframes) {
       const next = keyframe[name];
       if (!Number.isFinite(next)) continue;
       if (time < keyframe.timeMs) {
@@ -49,6 +78,28 @@ function getFrame(layer, time) {
     }
   }
   return values;
+}
+
+function composedFrame(node, elapsed, frames) {
+  if (frames.has(node)) return frames.get(node);
+  const { layer, parent, keyframes } = node;
+  const position = getFrame(layer, keyframes, elapsed);
+  if (parent) {
+    const inherited = composedFrame(parent, elapsed, frames);
+    // Child coordinates are in the authored scene. Transform the child's center around the
+    // parent's authored center, then place it at the parent's animated center.
+    const dx = position.x + (layer.width - parent.layer.width) / 2 - parent.layer.x;
+    const dy = position.y + (layer.height - parent.layer.height) / 2 - parent.layer.y;
+    const angle = inherited.rotation * Math.PI / 180;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    position.x = inherited.x + (parent.layer.width - layer.width) / 2 + (dx * cos - dy * sin) * inherited.scale;
+    position.y = inherited.y + (parent.layer.height - layer.height) / 2 + (dx * sin + dy * cos) * inherited.scale;
+    position.scale *= inherited.scale;
+    position.rotation += inherited.rotation;
+    position.opacity *= inherited.opacity;
+  }
+  frames.set(node, position);
+  return position;
 }
 
 function hexColor(value) {
@@ -347,7 +398,8 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
     });
 
     const entries = [];
-    for (const layer of scene.layers) {
+    for (const hierarchy of sceneHierarchy(scene.layers)) {
+      const { layer } = hierarchy;
       const offer = Number.isInteger(layer.productIndex) ? products[layer.productIndex] : null;
       const node = doc.createElement('div');
       node.dataset.layerId = layer.id;
@@ -435,7 +487,7 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
         node.appendChild(action);
         if (buyChip) node.appendChild(buyChip);
       }
-      const entry = { layer, node, media, action, draw, textContent, line, buyChip };
+      const entry = { hierarchy, layer, node, media, action, draw, textContent, line, buyChip };
       action?.addEventListener('keydown', event => {
         if (tv && (event.key === 'Enter' || event.key === 'OK')) {
           event.preventDefault();
@@ -523,11 +575,12 @@ export function sceneRenderer(stage, commerce, { squeeze, clock, moving, tv, all
       current.liftActions();
       const fontRatio = root.clientWidth / scene.width;
       let hasArtwork = false;
+      const frames = new Map();
       for (const entry of entries) {
         const { layer, node, media, action, draw, textContent, line } = entry;
-        const position = getFrame(layer, elapsed);
+        const position = composedFrame(entry.hierarchy, elapsed, frames);
         const { x, y, opacity, rotation, scale } = position;
-        const withinTime = elapsed >= (layer.startMs ?? 0) && elapsed < (layer.endMs ?? Infinity);
+        const withinTime = elapsed >= entry.hierarchy.start && elapsed < entry.hierarchy.end;
         const active = withinTime && opacity > 0 && scale > 0;
         entry.position = position;
         node.style.left = pct(x, scene.width);

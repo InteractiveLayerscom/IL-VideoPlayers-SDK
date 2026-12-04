@@ -440,6 +440,8 @@ Las capas de texto sin `fontFamily` usan el Inter variable que distribuye iADSer
 
 Los adaptadores pueden importar `sceneRenderer` y `normalizeScene` desde `@interactivelayers/player-sdk/scene`, o desde `web/scene.mjs` si publican la carpeta `web/`. `renderer.show(cue, time, stillActive)` devuelve una promesa que se resuelve cuando los recursos están listos. La animación continúa en el tiempo del contenido aunque la descarga se demore. Para preparar fuera de programa, usá `renderer.show(cue, time, stillActive, {hidden: true, onProgress})` y llamá a `renderer.reveal(time)` cuando la emisión tenga permiso de empezar. `onProgress` recibe la cantidad lista y el total de recursos. `renderer.hide()` cancela la preparación pendiente y libera los recursos de la escena. Los hosts que renderizan fuera de la vista usan el callback `hidden` al construir el renderer para informar su visibilidad real.
 
+Una capa con `parentId` conserva sus coordenadas en el espacio de la escena. El renderer combina su animación con el desplazamiento, la rotación, la escala y la opacidad de cada grupo o producto superior, y la dibuja durante la intersección de sus intervalos. Si un grupo está oculto, sus capas tampoco cargan recursos. Las escenas que llegan con todas las capas planas conservan su animación original.
+
 Si distribuís el renderer, incluí `web/scene-assets.mjs`, los archivos de `web/fonts/` y sus licencias. Inter usa `fonts/inter-latin-variable.woff2` bajo SIL Open Font License 1.1, en `fonts/OFL-Inter.txt`. El archivo de Inter tiene SHA-256 `66f616c491fc4593b643c42e607706cc5cd19787a64a1e79bb63e90673e095b9`.
 
 Los navegadores sin tipografías variables (Chrome y Firefox anteriores a 62, Safari anterior a 11) ignoran la regla y usan la tipografía de reemplazo.
