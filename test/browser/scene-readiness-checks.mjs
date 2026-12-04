@@ -93,4 +93,96 @@ export function sceneReadinessChecks() {
       finishImage();
     }
   });
+
+  test('nested groups compose authored transforms and clip child timing in raw and normalized creatives', async ({ page }) => {
+    await page.goto('/test/browser/fonts.html');
+    const results = await page.evaluate(async () => {
+      const { sceneRenderer, normalizeScene } = await import('/web/scene.mjs');
+      const stage = document.createElement('div');
+      stage.style.cssText = 'position:relative;width:960px;height:540px';
+      document.body.replaceChildren(stage);
+      const renderer = sceneRenderer(stage, { retire() {} }, {
+        clock: () => 0, moving: () => false,
+      });
+      const design = {
+        format: 'super', width: 400, height: 200, durationMs: 1000,
+        layers: [
+          { id: 'outer', type: 'group', x: 20, y: 10, width: 100, height: 80,
+            startMs: 200, endMs: 800,
+            keyframes: [{ timeMs: 1000, x: 40, y: 30, rotation: 180, scale: 2, opacity: .4 }] },
+          { id: 'leaf', parentId: 'inner', type: 'rect', x: 35, y: 25, width: 10, height: 10,
+            fill: '#144280', opacity: .8, keyframes: [{ timeMs: 1000, x: 45, opacity: .6 }] },
+          { id: 'inner', parentId: 'outer', type: 'group', x: 30, y: 20, width: 40, height: 20,
+            startMs: 400, endMs: 900,
+            keyframes: [{ timeMs: 1000, x: 50, rotation: 180, scale: 3, opacity: .5 }] },
+          { id: 'flat', type: 'rect', x: 300, y: 70, width: 20, height: 20, fill: '#321234',
+            keyframes: [{ timeMs: 1000, x: 340, rotation: 90 }] },
+        ],
+      };
+      const samples = [];
+      for (const scene of [design, normalizeScene(design, 'super')]) {
+        await renderer.show({ scene, products: [], start: 1000 }, 1399, () => true);
+        const leaf = stage.querySelector('[data-layer-id="leaf"]');
+        const flat = stage.querySelector('[data-layer-id="flat"]');
+        const before = leaf.style.visibility;
+        renderer.update(1500);
+        samples.push({
+          before, visible: leaf.style.visibility, x: leaf.style.left, y: leaf.style.top,
+          opacity: Number(leaf.style.opacity), transform: leaf.style.transform,
+          flat: [flat.style.left, flat.style.transform],
+        });
+        renderer.update(1800);
+        samples.at(-1).after = leaf.style.visibility;
+        renderer.hide();
+      }
+      return samples;
+    });
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(result).toMatchObject({
+        before: 'hidden', visible: 'visible', after: 'hidden', x: '30%', y: '20%',
+        transform: 'rotate(180deg) scale(3)', flat: ['80%', 'rotate(45deg) scale(1)'],
+      });
+      expect(result.opacity).toBeCloseTo(.3675, 5);
+    }
+  });
+
+  test('hidden and invalid parent chains do not stage their child assets', async ({ page }) => {
+    const requested = [];
+    await page.route(origin + '/**', route => {
+      requested.push(route.request().url());
+      return route.fulfill({ contentType: 'image/svg+xml', body: svg });
+    });
+    await page.goto('/test/browser/fonts.html');
+    const rendered = await page.evaluate(async base => {
+      const { sceneRenderer, normalizeScene } = await import('/web/scene.mjs');
+      const stage = document.createElement('div');
+      document.body.replaceChildren(stage);
+      const renderer = sceneRenderer(stage, { retire() {} }, {
+        clock: () => 0, moving: () => false, resourceTimeoutMs: 2000,
+      });
+      const box = { x: 0, y: 0, width: 20, height: 20, keyframes: [] };
+      const design = { format: 'super', width: 200, height: 100, durationMs: 1000, layers: [
+        { ...box, id: 'plain', type: 'rect', fill: '#123456' },
+        { ...box, id: 'outer-hidden', type: 'group', hidden: true },
+        { ...box, id: 'inner-hidden', type: 'group', parentId: 'outer-hidden' },
+        { ...box, id: 'hidden-img', type: 'image', parentId: 'inner-hidden', src: base + '/hidden.svg' },
+        { ...box, id: 'cycle-a', type: 'group', parentId: 'cycle-b' },
+        { ...box, id: 'cycle-b', type: 'group', parentId: 'cycle-a' },
+        { ...box, id: 'cycle-img', type: 'image', parentId: 'cycle-a', src: base + '/cycle.svg' },
+        { ...box, id: 'orphan-img', type: 'image', parentId: 'absent', src: base + '/orphan.svg' },
+        { ...box, id: 'finished', type: 'product', endMs: 300 },
+        { ...box, id: 'late-img', type: 'image', parentId: 'finished', startMs: 400, src: base + '/late.svg' },
+      ] };
+      const ids = [];
+      for (const scene of [design, normalizeScene(design, 'super')]) {
+        await renderer.show({ scene, products: [], start: 0 }, 0, () => true);
+        ids.push([...stage.querySelectorAll('[data-layer-id]')].map(node => node.dataset.layerId));
+        renderer.hide();
+      }
+      return ids;
+    }, origin);
+    expect(rendered).toEqual([['plain', 'finished'], ['plain', 'finished']]);
+    expect(requested).toEqual([]);
+  });
 }
