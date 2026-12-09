@@ -24,7 +24,7 @@ function rig(options) {
     getNetworkingEngine: () => ({ registerResponseFilter() {}, unregisterResponseFilter() {} }) };
   const sdk = attachShaka({ player, clientContainer: doc.querySelector('#c'), serverContainer: doc.querySelector('#v'),
     stage: doc.querySelector('#s'), interval: false, fetchImpl: async () => ({ ok: true, status: 204 }), ...options });
-  return { sdk, doc, window, video, plays: () => plays, paused: () => paused, set: (v) => { time = v; } };
+  return { sdk, doc, window, video, manager, plays: () => plays, paused: () => paused, set: (v) => { time = v; } };
 }
 const midroll = { id: 'd', format: 'midroll', linearCreativeId: 'c', start: 0, end: Number.MAX_SAFE_INTEGER, commerce: offer };
 
@@ -40,6 +40,29 @@ test('Shaka without it keeps the program clock', () => {
   const r = rig({ commerce: { locale: 'es' } });
   assert.equal(r.sdk.clock(), null);
   r.sdk.destroy();
+});
+
+test('Shaka hides a contextual graphic at a stitched cut before ad-started reaches the player', () => {
+  const r = rig({ timeline: 'media' });
+  r.manager.getCuePoints = () => [{ start: 10, end: 15 }];
+  r.sdk.addCue({ id: 'scene', format: 'super', start: 1000, end: 20000,
+    scene: { format: 'super', width: 100, height: 100, durationMs: 19000,
+      layers: [{ id: 'box', type: 'rect', x: 0, y: 0, width: 20, height: 20, fill: '#112233' }] } });
+  const scene = () => r.doc.querySelector('.il-scene');
+  try {
+    assert.ok(scene(), 'scene plays during the programme');
+    for (const time of [9.7, 10.01, 14.9, 15.1]) {
+      r.set(time);
+      r.sdk.tick();
+      assert.equal(scene(), null, `no scene near the stitched ad at ${time}s`);
+    }
+    r.set(15.5);
+    r.sdk.tick();
+    assert.ok(scene(), 'scene resumes after the stitched break');
+  } finally {
+    r.sdk.destroy();
+    r.window.close();
+  }
 });
 
 test('Shaka pauseOnOpen pauses on opening and resumes its own pause on closing', () => {

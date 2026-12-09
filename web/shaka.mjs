@@ -85,8 +85,17 @@ export function attachShaka({ player, clientContainer, serverContainer, programT
     if (datedPlaylist) return player.getPlayheadTimeAsDate()?.getTime();
     return nativeProgramTime(video);
   });
+  const linearAd = () => {
+    if (manager.getCurrentAd()?.isLinear()) return true;
+    // Shaka reports stitched cue points in media seconds before its timeupdate-driven ad-started event.
+    // Allow for the SDK tick and the difference between the media clock and the displayed frame.
+    const time = video.currentTime;
+    const lead = 0.5 * Math.max(1, video.playbackRate);
+    return manager.getCuePoints?.().some(({ start, end }) => Number.isFinite(start) && Number.isFinite(end) &&
+      end > start && time >= start - lead && time < end + 0.25) ?? false;
+  };
   const presenting = () => !video.seeking && !video.ended && video.readyState >= 2 &&
-    !video.ownerDocument.hidden && !manager.getCurrentAd()?.isLinear();
+    !video.ownerDocument.hidden && !linearAd();
   const playing = () => presenting() && !video.paused;
   const properties = {
     position: 'absolute', left: '0', top: '0', right: 'auto', bottom: 'auto', width: '75%', height: '75%',
@@ -154,7 +163,7 @@ export function attachShaka({ player, clientContainer, serverContainer, programT
   };
   const session = createSession({
     ...source, clock, renderer, playing, presenting,
-    presentingCard: () => !video.ended && !video.seeking && video.readyState >= 2 && !manager.getCurrentAd()?.isLinear(),
+    presentingCard: () => !video.ended && !video.seeking && video.readyState >= 2 && !linearAd(),
     presentingSpot: () => !video.seeking && !video.ended && !video.ownerDocument.hidden,
     scenes: sceneSupported(window),
     sceneFeatures: sceneFeatures(window, allowVideo, allowAudio),
