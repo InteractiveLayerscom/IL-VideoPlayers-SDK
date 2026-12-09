@@ -19,7 +19,9 @@ function rig(options) {
   });
   video.pause = () => { paused = true; video.dispatchEvent(new window.Event('pause')); };
   video.play = async () => { plays++; paused = false; video.dispatchEvent(new window.Event('play')); };
-  const manager = { setContainers() {}, addCustomInterstitial() {}, getCurrentAd: () => null, addEventListener() {}, removeEventListener() {} };
+  const manager = Object.assign(new window.EventTarget(), {
+    setContainers() {}, addCustomInterstitial() {}, getCurrentAd: () => null,
+  });
   const player = { getAdManager: () => manager, getMediaElement: () => video, getPlayheadTimeAsDate: () => null,
     getNetworkingEngine: () => ({ registerResponseFilter() {}, unregisterResponseFilter() {} }) };
   const sdk = attachShaka({ player, clientContainer: doc.querySelector('#c'), serverContainer: doc.querySelector('#v'),
@@ -59,6 +61,54 @@ test('Shaka hides a contextual graphic at a stitched cut before ad-started reach
     r.set(15.5);
     r.sdk.tick();
     assert.ok(scene(), 'scene resumes after the stitched break');
+  } finally {
+    r.sdk.destroy();
+    r.window.close();
+  }
+});
+
+test('Shaka keeps its static L hidden when the linear ad takes over the shared AdManager', async () => {
+  const r = rig({ timeline: 'media', commerce: { locale: 'es' } });
+  const client = r.doc.querySelector('#c');
+  const graphic = r.doc.createElement('img');
+  graphic.src = 'https://assets.invalid/l.png';
+  let current = null;
+  r.manager.getCurrentAd = () => current;
+  r.manager.addCustomInterstitial = ({ id }) => {
+    current = { getAdId: () => id, isLinear: () => false };
+    client.append(graphic);
+  };
+  try {
+    r.sdk.addCue({ id: 'static', format: 'l', imageUrl: graphic.src, start: 1000, end: 20000 });
+    assert.equal(graphic.hasAttribute('data-il-hold'), false);
+
+    const otherGraphic = graphic.cloneNode();
+    client.prepend(otherGraphic);
+    r.set(10.05);
+    current = { getAdId: () => 'ssai', isLinear: () => true };
+    r.manager.dispatchEvent(new r.window.Event('ad-started'));
+    await Promise.resolve();
+    assert.equal(graphic.hasAttribute('data-il-hold'), true);
+    assert.equal(otherGraphic.hasAttribute('data-il-hold'), false);
+    assert.equal(r.video.hasAttribute('data-il-unsqueeze'), true);
+
+    r.sdk.setLinearAd(true, { creativeId: 'c', deliveryId: midroll.id });
+    r.sdk.addCue(midroll);
+    assert.ok(r.doc.querySelector('.il-commerce'), 'the spot can still show its own product');
+    assert.equal(graphic.hasAttribute('data-il-hold'), true);
+    assert.equal(r.video.hasAttribute('data-il-unsqueeze'), true);
+
+    r.manager.getCuePoints = () => [{ start: 10, end: 15 }];
+    r.set(15.05);
+    current = null;
+    r.manager.dispatchEvent(new r.window.Event('ad-stopped'));
+    r.sdk.setLinearAd(false);
+    assert.equal(graphic.hasAttribute('data-il-hold'), true);
+
+    r.set(15.5);
+    r.sdk.tick();
+    assert.equal(graphic.hasAttribute('data-il-hold'), false);
+    assert.equal(r.video.hasAttribute('data-il-unsqueeze'), false);
   } finally {
     r.sdk.destroy();
     r.window.close();

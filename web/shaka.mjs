@@ -55,17 +55,25 @@ export function attachShaka({ player, clientContainer, serverContainer, programT
   let datedPlaylist = false;
   let desired = null;
   let muted = null;
+  let lastImage = null;
   function ownsCurrent(cue) {
     return manager.getCurrentAd()?.getAdId() === 'il/' + cue.id;
   }
   function matchImage(url) {
     return Array.from(clientContainer.querySelectorAll('img')).find((el) => el.src === url);
   }
+  function imageFor(cue) {
+    // The contextual interstitial can stay in the client container after the manager reports a linear ad.
+    if (lastImage?.src === cue.imageUrl && clientContainer.contains(lastImage)) return lastImage;
+    lastImage = ownsCurrent(cue) ? matchImage(cue.imageUrl) ?? null : null;
+    return lastImage;
+  }
   // Shaka owns timing, placement, image teardown and the L transform. The CSS gate
   // suppresses just our graphic while paused, seeking, or in a stitched linear break.
   function mute(cue) {
-    if (!cue || !ownsCurrent(cue)) return;
-    const img = matchImage(cue.imageUrl);
+    if (!cue) return;
+    const img = imageFor(cue);
+    if (!img && !ownsCurrent(cue)) return;
     if (img) img.setAttribute('data-il-hold', '');
     if (cue.format === 'l') video.setAttribute('data-il-unsqueeze', '');
     muted = img || null;
@@ -124,13 +132,18 @@ export function attachShaka({ player, clientContainer, serverContainer, programT
   const renderer = {
     show(cue, time, stillActive) {
       isActive = stillActive;
-      unmute();
       desired = cue;
-      if (cue.format === 'midroll') { commerce.show(cue, stillActive); return; }
+      if (cue.format === 'midroll') {
+        mute(last);
+        commerce.show(cue, stillActive);
+        return;
+      }
+      unmute();
       if (cue.scene) {
         scenes.show(cue, time, stillActive);
         return;
       }
+      if (last?.id !== cue.id || last.imageUrl !== cue.imageUrl) lastImage = null;
       last = cue;
       const ad = asInterstitial(cue, time, video.currentTime);
       if (!submitted.has(ad.id)) {
@@ -151,7 +164,7 @@ export function attachShaka({ player, clientContainer, serverContainer, programT
     detached: () => !sceneStage.isConnected,
     visible(cue) {
       if (cue.scene) return scenes.visible();
-      const visible = ownsCurrent(cue) && imageVisible(matchImage(cue.imageUrl));
+      const visible = ownsCurrent(cue) && imageVisible(imageFor(cue));
       if (visible) commerce.show(cue, isActive);
       return visible;
     },
@@ -178,15 +191,21 @@ export function attachShaka({ player, clientContainer, serverContainer, programT
     session.updateManifest(playlist);
   };
   network.registerResponseFilter(filter);
+  let disposed = false;
   const sync = () => {
+    if (disposed) return;
+    if (muted && !clientContainer.contains(muted)) unmute();
     session.tick();
     if (!desired) mute(last);
   };
   const onStarted = () => {
     queueMicrotask(sync);
   };
+  const onStopped = () => {
+    if (!linearAd() || !clientContainer.contains(muted)) unmute();
+  };
   manager.addEventListener('ad-started', onStarted);
-  manager.addEventListener('ad-stopped', unmute);
+  manager.addEventListener('ad-stopped', onStopped);
   const unlisten = listenToVideo(video, sync);
   // A new source closes a product kept from the old one. Shaka says so itself: `loading` (load() was called) and
   // `unloading`. The element's `emptied` is not used: Shaka recovers a failed MediaSource by attaching it again
@@ -198,11 +217,12 @@ export function attachShaka({ player, clientContainer, serverContainer, programT
     // The ads module asks for scene products only when this session renders commerce.
     commerce: commerce.enabled ? source.commerce : undefined,
     destroy() {
+      disposed = true;
       unlisten();
       for (const name of ['loading', 'unloading']) player.removeEventListener?.(name, mediaChanged);
       pausing?.dispose();
       manager.removeEventListener('ad-started', onStarted);
-      manager.removeEventListener('ad-stopped', unmute);
+      manager.removeEventListener('ad-stopped', onStopped);
       network.unregisterResponseFilter(filter);
       session.destroy();
     },
